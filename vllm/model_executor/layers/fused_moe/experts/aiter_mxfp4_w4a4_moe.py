@@ -306,10 +306,11 @@ def _aiter_w4a4_gemms(
     # (`if preshuffle_weights: N = N * 16`).
     n_w1 = w1_data.shape[-1] * 16 if preshuffle_weights else w1_data.shape[-1]
     # Quantize GEMM1's output to MXFP4 in its epilogue, feeding GEMM2 directly.
+    # A padded intermediate is fine: GEMM2 reads only the unpadded columns below.
     fused_out_quant = (
         on_gfx1250()
-        and (unpadded_N_w1 is None or unpadded_N_w1 == n_w1)
         and (n_w1 // 2) % 32 == 0
+        and (unpadded_N_w1 is None or (unpadded_N_w1 // 2) % 32 == 0)
     )
 
     # GEMM1: gate+up projection.
@@ -331,6 +332,10 @@ def _aiter_w4a4_gemms(
 
     if fused_out_quant:
         mid_q, mid_scale = raw_intermediate
+        if unpadded_N_w1 is not None and unpadded_N_w1 != n_w1:
+            # Keep the real intermediate columns (2 per byte, 32 per scale).
+            mid_q = mid_q[:, : unpadded_N_w1 // 4]
+            mid_scale = mid_scale[:, : unpadded_N_w1 // 64]
     else:
         # The swiglu epilogue already halved N.
         intermediate = (
