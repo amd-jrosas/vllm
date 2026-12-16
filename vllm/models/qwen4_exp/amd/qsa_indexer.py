@@ -418,7 +418,19 @@ class QSAIndexer(nn.Module):
         if attn.use_fused_qsa_prepare:
             if qkv is None or slot_mapping is None:
                 raise ValueError("fused QSA prepare requires qkv and slot_mapping")
-            projected_q, raw_keys = self.project(hidden_states)
+            qkv_width = attn.qkv_width
+            if qkv_width is not None:
+                # qkv_proj also produced this indexer's Q/K (merged GEMM).
+                projected_q, raw_keys = qkv[:num_tokens, qkv_width:].split(
+                    (
+                        self.index_n_heads * self.index_head_dim,
+                        self.index_kv_heads * self.index_head_dim,
+                    ),
+                    dim=-1,
+                )
+                qkv = qkv[:, :qkv_width]
+            else:
+                projected_q, raw_keys = self.project(hidden_states)
             q, main_outputs = self._fused_prepare(
                 projected_q,
                 raw_keys,

@@ -21,7 +21,11 @@ from vllm.model_executor.layers.attention.attention import (
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    QKVParallelLinear,
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
@@ -650,6 +654,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and self.head_dim & (self.head_dim - 1) == 0
             and self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES
         )
+        # The fused prepare reads the indexer's Q/K and the main q/k/v/gate from
+        # projections of the same input, so after loading both run as one GEMM
+        # (see `_merge_index_qk_proj`). The --monokernel decode kernel reads the
+        # two weights separately, so they stay apart there.
+        self.merge_index_qk_proj = self.use_fused_qsa_prepare and not getattr(
+            vllm_config.kernel_config, "monokernel", False
+        )
+        # Width of the q/k/v/gate columns in qkv_proj's output; the columns after
+        # it are the indexer's Q/K. None until the projections are merged.
+        self.qkv_width: int | None = None
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.register_buffer(
             "topk_indices_buffer",
@@ -669,6 +683,32 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def process_weights_after_loading(self) -> None:
         self._k_scale_float = self._k_scale.item()
         self._v_scale_float = self._v_scale.item()
+        if self.merge_index_qk_proj:
+            self._merge_index_qk_proj()
+
+    def _merge_index_qk_proj(self) -> None:
+        """Append the indexer's Q/K projection rows to qkv_proj's weight.
+
+        One GEMM then produces [q, gate, k, v | index q, index k], saving a
+        launch and a read of the activations per QSA layer. index_qk_proj keeps
+        a view of its rows in the merged weight. Only plain unquantized linears
+        without bias are merged; anything else keeps the separate projections.
+        """
+        qkv_proj, index_qk_proj = self.qkv_proj, self.indexer.index_qk_proj
+        if not (
+            isinstance(qkv_proj.quant_method, UnquantizedLinearMethod)
+            and isinstance(index_qk_proj.quant_method, UnquantizedLinearMethod)
+            and getattr(qkv_proj, "bias", None) is None
+            and getattr(index_qk_proj, "bias", None) is None
+            and qkv_proj.weight.dtype == index_qk_proj.weight.dtype
+            and qkv_proj.weight.shape[1] == index_qk_proj.weight.shape[1]
+        ):
+            return
+        qkv_width = qkv_proj.weight.shape[0]
+        merged = torch.cat([qkv_proj.weight.data, index_qk_proj.weight.data])
+        qkv_proj.weight.data = merged
+        index_qk_proj.weight.data = merged[qkv_width:]
+        self.qkv_width = qkv_width
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
