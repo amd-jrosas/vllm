@@ -2383,6 +2383,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         spec_sequence_masks = attn_metadata.spec_sequence_masks
         spec_token_indx = attn_metadata.spec_token_indx
         non_spec_token_indx = attn_metadata.non_spec_token_indx
+        # Spec tokens lead the batch: gather/scatter by index become row slices.
+        spec_tokens_first = attn_metadata.spec_tokens_first
+        num_spec_tokens = spec_token_indx.shape[0] if spec_tokens_first else 0
         spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
         self_kv_cache = self.kv_cache
@@ -2414,6 +2417,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 a_spec = a
                 b_spec = b
                 mixed_qkv_non_spec = None
+            elif spec_tokens_first:
+                mixed_qkv_spec = mixed_qkv[:num_spec_tokens]
+                a_spec = a[:num_spec_tokens]
+                b_spec = b[:num_spec_tokens]
+                mixed_qkv_non_spec = mixed_qkv[num_spec_tokens:]
             else:
                 mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
                 a_spec = a.index_select(0, spec_token_indx)
@@ -2463,8 +2471,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Pure prefill: conv + post-conv prep in one kernel.
             assert mixed_qkv_non_spec is not None
             if spec_sequence_masks is not None:
-                a_non_spec = a.index_select(0, non_spec_token_indx)
-                b_non_spec = b.index_select(0, non_spec_token_indx)
+                a_non_spec = (
+                    a[num_spec_tokens:]
+                    if spec_tokens_first
+                    else a.index_select(0, non_spec_token_indx)
+                )
+                b_non_spec = (
+                    b[num_spec_tokens:]
+                    if spec_tokens_first
+                    else b.index_select(0, non_spec_token_indx)
+                )
             else:
                 a_non_spec, b_non_spec = a, b
             prefill_post_conv = gdn_prefill_conv(
@@ -2594,8 +2610,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     "mixed_qkv_non_spec must be provided for prefill path"
                 )
                 if spec_sequence_masks is not None:
-                    a_non_spec = a.index_select(0, non_spec_token_indx)
-                    b_non_spec = b.index_select(0, non_spec_token_indx)
+                    a_non_spec = (
+                        a[num_spec_tokens:]
+                        if spec_tokens_first
+                        else a.index_select(0, non_spec_token_indx)
+                    )
+                    b_non_spec = (
+                        b[num_spec_tokens:]
+                        if spec_tokens_first
+                        else b.index_select(0, non_spec_token_indx)
+                    )
                 else:
                     a_non_spec = a
                     b_non_spec = b
@@ -2951,7 +2975,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_non_spec, last_recurrent_state = None, None
 
         # 3. Merge core attention output
-        if spec_sequence_masks is not None and core_attn_out_non_spec is not None:
+        if (
+            spec_sequence_masks is not None
+            and core_attn_out_non_spec is not None
+            and spec_tokens_first
+        ):
+            core_attn_out[:num_spec_tokens] = core_attn_out_spec.squeeze(0)
+            if not prefill_in_place:
+                out_non_spec = core_attn_out_non_spec.squeeze(0)
+                core_attn_out[
+                    num_spec_tokens : num_spec_tokens + out_non_spec.shape[0]
+                ] = out_non_spec
+        elif spec_sequence_masks is not None and core_attn_out_non_spec is not None:
             core_attn_out.index_copy_(0, spec_token_indx, core_attn_out_spec.squeeze(0))
             core_attn_out.index_copy_(
                 0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
